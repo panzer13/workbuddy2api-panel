@@ -13,8 +13,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
@@ -124,6 +124,8 @@ type Config struct {
 	BudgetLimit float64
 	// BurstCreditLimit <=0 不拦：5 分钟窗口内累计 credit 达此值即拒（issue #229）。
 	BurstCreditLimit float64
+	// InboundChatLimit 可选入站 chat 令牌桶 + 并发闸（全 0 = 关闭）。
+	InboundChatLimit InboundChatLimitConfig
 	// CacheLowRate <=0 不拦：连续 5 轮命中率低于此百分比即冷却 60s（issue #229）。
 	CacheLowRate float64
 	// RequestLog 请求指标与脱敏 JSONL 归档（可选；nil = 不记录）。
@@ -310,9 +312,11 @@ type Handler struct {
 	// 只做一次 refresh 求证、只计一次 session dead（issue #438）。进程内状态。
 	gw401 gateway401Gate
 	// restrict 11140 风控连坐保护（restrict.go）：同一域、同一窗口内多个账号被限制就暂停该域派发。
-	restrict    restrictionGate
-	taskMu      sync.Mutex
-	taskRunning map[string]bool
+	restrict restrictionGate
+	// inboundLimiter 可选入站 chat 限流；nil 指针表示关闭（默认）。
+	inboundLimiter atomic.Pointer[inboundChatLimiter]
+	taskMu         sync.Mutex
+	taskRunning    map[string]bool
 	// videos 视频任务台账：上游任务只对提交它的账号可见，查询必须回到同一账号；
 	// 进程内（重启清空，查询时有界探测自愈），见 videos.go 文件头。
 	videoLedger *videoTaskStore
@@ -357,6 +361,7 @@ func NewHandler(cfg Config) *Handler {
 		respStore:    newResponsesStore(),
 	}
 	h.budget.setGuards(cfg.BurstCreditLimit, cfg.CacheLowRate)
+	h.SetInboundChatLimit(cfg.InboundChatLimit)
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("POST /v1/responses", h.withAuth(h.responses))
 	// Codex 客户端在 supports_websockets/prefer_websockets 时先探 GET /v1/responses 升级 WS。
@@ -730,11 +735,18 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 		// quota     = 可用号的总额度。三者分开写，避免读者猜。
 		"credits": func() map[string]any {
 			available, snapshot, quota, byRealm := h.creditsSummary("")
+			// today_used 今日（本地自然日 00:00 起）实测扣费积分合计，来自
+			// usage.Recorder 的逐请求 usage.credit（与 /panel/api/usage 同口径）。
+			// 与余额趋势表的「今日消耗*」不同：后者靠 30 分钟采样净变化估算，只是
+			// 下界；这里是上游末帧 usage.credit 的实测累计（未观测到 credit 的请求不计）。
+			todayUsed, todayByRealm := h.todayCreditsUsed()
 			return map[string]any{
-				"available": available,
-				"snapshot":  snapshot,
-				"quota":     quota,
-				"by_realm":  byRealm,
+				"available":           available,
+				"snapshot":            snapshot,
+				"quota":               quota,
+				"by_realm":            byRealm,
+				"today_used":          todayUsed,
+				"today_used_by_realm": todayByRealm,
 			}
 		}(),
 		"redis_mode": redisMode,
@@ -835,6 +847,25 @@ func (h *Handler) creditsSummary(realm string) (available, snapshot, quota int64
 		agg["quota"] += st.CreditsTotal
 	}
 	return
+}
+
+// todayCreditsUsed 今日（本地自然日 00:00 起）实测扣费积分合计及分域值。
+// 数据源：usage.Recorder 的逐请求 usage.credit 累计（与 /panel/api/usage 同口径）。
+// 与余额趋势表的「今日消耗*」不同：后者靠 30 分钟采样净变化估算，只 是下界；
+// 这里是上游末帧 usage.credit 的实测累计（未 观测到 credit 的请求不计）。
+func (h *Handler) todayCreditsUsed() (float64, map[string]float64) {
+	byRealm := map[string]float64{}
+	if h.cfg.Usage == nil {
+		return 0, byRealm
+	}
+	now := time.Now()
+	y, m, d := now.Date()
+	start := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	snap := h.cfg.Usage.SnapshotWindow(usage.Window{From: start, To: now}, nil, nil)
+	for _, row := range snap.ByRealm {
+		byRealm[row.Key] = row.Credits
+	}
+	return snap.Totals.Credits, byRealm
 }
 
 // dynamicModelsCache 动态模型缓存。
@@ -1391,6 +1422,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if admitted, _ := r.Context().Value(budgetAdmittedKey{}).(bool); !admitted && !h.admitBudget(w) {
 		return
 	}
+	// 可选入站限流：超限回 429 + Retry-After，默认关闭不影响吞吐。
+	if release, ok := h.admitInboundChat(w); !ok {
+		return
+	} else {
+		defer release()
+	}
 	// 客户端 IP 提取（按请求传递到 ChatStream，不透传时 upstream 侧忽略）；
 	// 消除早年共享字段方案的并发交叉污染（issue：ClientIP 竞态）。
 	clientIP := upstream.ExtractClientIP(r)
@@ -1542,6 +1579,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 上游只认裸名，不受影响。别名接管的目标自带域指向，偏好不再介入。
 	if bareFromClient && modelEcho == "" && !routed {
 		realm = h.bareRealmRoute(bareModel)
+	}
+	// 别名接管的目标自带域指向（如 deepseek-v4-flash=cn:deepseek-v4.1-flash）时，
+	// 若客户端原发裸名且目标域已无可用号，回退到另一域。这样 CN 全灭时托管搜索与
+	// 主对话都能继续走健康的 global 号（与 auxiliaryRealms 同口径）；显式域前缀
+	// 与 models.routes 改道不受影响。
+	if bareFromClient && !routed && h.cfg.GlobalEnabled {
+		if cap, _ := h.cfg.Pool.CapacityForModel(curModel, realm); cap == 0 {
+			other := "global"
+			if realm == "global" {
+				other = "cn"
+			}
+			if capOther, _ := h.cfg.Pool.CapacityForModel(curModel, other); capOther > 0 {
+				log.Printf("INFO: [server] domain fallback for bare model: %s (%s -> %s, no account in %s)",
+					peek.Model, realm, other, realm)
+				realm = other
+				routeModel = other + ":" + bareModel
+			}
+		}
 	}
 	// poolQuotaPair：deepseek-v4.1-flash → deepseek-v4-flash 这一对额外要求「本域账号
 	// 全部处于该模型的 6004 冷却中」才降级（issue #306）。v4.1 的免费窗口是按账号 24h
@@ -1712,12 +1767,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// 11140 风控连坐暂停（restrict.go）：本域同一窗口里已经有多个账号被上游判「异常行为」，
 	// 说明这轮扫荡是冲设备/出口来的。此时再拿账号去试只会扩大损失，直接快速失败。
-	if d := h.restrict.remaining(realm); d > 0 {
-		secs := int(d.Seconds() + 0.999)
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "account_restricted_hold",
-			fmt.Sprintf("upstream restricted several accounts recently (403 / code 11140); dispatch paused for %ds to avoid further bans — do not rotate accounts or retry in a loop", secs),
-			"wait for the restriction hold to expire or appeal to WorkBuddy; rotating accounts during a restriction wave gets more of them banned")
+	if h.restrictionHeld(w, realm) {
 		st.status = http.StatusServiceUnavailable
 		st.outcome = reqlog.OutcomeHTTPError
 		return
@@ -1825,6 +1875,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 同号重试（保住账号级前缀缓存，不换号不罚号、不占 MaxRotate 槽位），仍 11133
 	// 才按原样 400 透传。
 	paramInvalidRetried := false
+	// badImageRetries 本次请求已按上游错误索引剥离坏图块的次数（同号重试，不耗轮转槽位）。
+	badImageRetries := 0
 	// afterToolsApplied 本次请求是否已做过 11153 修复（工具结果与尾部 user 之间
 	// 插空 assistant，见 upstream/aftertools.go）。只做一次：形态修过仍被拒就是
 	// 同一形态的确定性拒绝，重复插只会改坏历史。
@@ -1870,17 +1922,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		stickyModel = "global:" + bareModel
 	}
 	stickyUID := ""
-	// 到期积分优先清仓（硬路由，窗口含今日及未来 N-1 天）：仅当本次确实存在窗口内
-	// 到期候选、选号会走硬路由时才绕过会话粘性；窗口内无候选时会回退普通加权/策略
-	// 路由，粘性照常解析/生效（不再因为开关开启就全程禁用粘性）。请求成功仍照常
-	// Bind（粘性跟随最终成功号），硬路由结束后可直接接回最近暖号。
-	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
+	// 到期积分优先清仓（硬路由，窗口含今日及未来 N-1 天）：
+	//   - bypass=true 且存在硬路由候选：所有请求（含已绑定会话）都绕过粘性；
+	//   - bypass=false 且存在硬路由候选：只有**没有绑定记录的新会话**绕过粘性，
+	//     旧会话继续走原绑定号（保护前缀缓存）；
+	//   - 无硬路由候选：粘性正常解析/生效。
+	// 请求成功仍照常 Bind（粘性跟随最终成功号）。
+	hasExpiringFirst := h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm)
+	bypassExpiringSticky := hasExpiringFirst && h.cfg.Pool.ExpiringFirstBypassSticky()
+	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !bypassExpiringSticky {
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
 		// 用 routeModel 而非 peek.Model（issue #30）：映射后必须按真实模型的
 		// 可用性口径判绑定，别名名不在任何账本里。
-		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModel); ok {
-			stickyUID = uid
+		// bypass=false + 硬路由存在：没有 binding 的新会话不在这里分配，留给 pickCost
+		// 第一层硬路由选锁定的目标；已有 binding 的旧会话照常解析/保留粘性。
+		if !hasExpiringFirst || h.cfg.Session.HasBindingForModel(bindKey, stickyModel) {
+			if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModel); ok {
+				stickyUID = uid
+			}
 		}
 	}
 	// 降级换模型后按新模型重解析粘性（issue #407）：全池原模型 6004 时上面的
@@ -1901,12 +1961,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		stickyUID = ""
-		// 降级换模型后按新模型判断硬路由候选：新模型上有窗口内到期候选时仍走硬路由，
-		// 不解析粘性；没有时按新模型正常解析粘性（#407）。
-		if h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
+		// 降级换模型后按新模型判断硬路由候选：bypass=true 且有候选时仍走硬路由；
+		// bypass=false 时只有没有 binding 的新会话留给硬路由，旧会话照常解析粘性（#407）。
+		hasExpiring := h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm)
+		if hasExpiring && h.cfg.Pool.ExpiringFirstBypassSticky() {
 			return
 		}
-		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModelFor(curModel)); ok {
+		sm := stickyModelFor(curModel)
+		if hasExpiring && !h.cfg.Session.HasBindingForModel(bindKey, sm) {
+			return
+		}
+		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, sm); ok {
 			stickyUID = uid
 		}
 	}
@@ -2477,6 +2542,32 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				logfmt.Label(acct.UID, acct.Nickname), bareModel, resend+1, advisoryResendMax, delay)
 			if !sleepCtx(r.Context(), delay) {
 				resendAborted = true // 客户端已断连：别再拿这份 11-128 去罚号
+				break
+			}
+			attemptStarted = time.Now()
+			rc, status, respBody, terr = h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+		}
+		// 坏图块自动剥离（unsupported_image_format）：客户端偶发把无法解码的图片
+		// 序列化成 1x1 占位 PNG 随历史发来，上游 400 并在错误体给出
+		// messages[i].content[j]。删掉该图片块后同号同会话重试：不罚号、不轮转、
+		// 不占 MaxRotate 槽位，其余消息与图片完整保留。仍失败才走原有 400 透传。
+		for badImageRetries < badImageRetryMax && status == http.StatusBadRequest &&
+			upstream.IsBadImageFormat(string(respBody)) {
+			fixed, ok := upstream.StripBadImagePart(body, string(respBody))
+			if !ok {
+				break
+			}
+			if rc != nil {
+				rc.Close()
+				rc = nil
+			}
+			badImageRetries++
+			body = fixed
+			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+			log.Printf("WARN: [server] chat acct=%s model=%s: upstream bad image (unsupported_image_format), strip #%d and resend same account",
+				logfmt.Label(acct.UID, acct.Nickname), bareModel, badImageRetries)
+			if !sleepCtx(r.Context(), badImageRetryWait) {
+				resendAborted = true
 				break
 			}
 			attemptStarted = time.Now()
@@ -3917,6 +4008,12 @@ func modelQuotaCode(reason string) int {
 // 首帧与末帧几乎同时到）时，total−ttfb 只剩几毫秒，拿它当分母会把几百 token 除成
 // 上万 tok/s 的幻数。这种形态下「生成时长」根本不可测，诚实的分母只有端到端。
 //
+// minGenWindow 只拦住「毫秒级」的那个极端；窗口落在 200ms～几百 ms 的「长 TTFB +
+// 一次回吐」仍会除出幻数（issue #445 实测：TTFB 34.005s、总 34.256s、1554 token →
+// 6191 tok/s，把只有 10 条样本的小时均值拉到 857.5 tok/s）。因此再叠一道可信度守卫：
+// 折算速率高过 maxPlausibleTPS、或 TTFB 超过生成窗口的 maxTTFBGenRatio 倍，都视为
+// 生成窗口不可测，同样退回端到端（与上面同一兜底语义：保留样本、不改 vn 计数）。
+//
 // 用量账本（handler）与控制台流水行（logging.go）都走这一个函数：两处各算一遍时
 // 口径漂移过一次（流水行漏扣 TTFB、与面板数字对不上），共用是防再次分叉的唯一办法。
 func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64, bool) {
@@ -3925,7 +4022,11 @@ func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64
 	}
 	gen := total
 	if g := total - ttfb; g >= minGenWindow {
-		gen = g
+		rate := float64(completionTokens) / g.Seconds()
+		// 可信度守卫（issue #445）：速率或 TTFB/生成窗口比超出合理范围 → 窗口不可测。
+		if ttfb <= maxTTFBGenRatio*g && rate <= maxPlausibleTPS {
+			gen = g
+		}
 	}
 	return float64(completionTokens) / gen.Seconds(), true
 }
@@ -3935,6 +4036,20 @@ func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64
 // 末帧通常铺满剩余窗口，200ms 远低于正常生成时长，不影响真实快速输出（缓存命中后的
 // 爆发）被如实报告。
 const minGenWindow = 200 * time.Millisecond
+
+// 生成窗口可信度上限（issue #445）。
+//
+// maxPlausibleTPS：单次响应能报出的合理速率上限（tok/s）。实测正常样本峰顶约
+// 500 tok/s（12-26 18:39，4503ms 生成 2268 token）；攒批回吐的伪速率都在 850+，
+// 600 给真实提速留了余量，又能兜住「TTFB 不算太离谱、但窗口仍太短」的样本。
+//
+// maxTTFBGenRatio：TTFB 超过生成窗口的这个倍数时，说明首帧等了太久、剩下那截
+// 窗口不代表真实生成段（攒批样本多为 10~200 倍）。20 倍以内不动——短回答
+// （如 10 token / TTFB 4.8s / 窗口 372ms，比值 12.9）应保留原读数。
+const (
+	maxPlausibleTPS = 600.0
+	maxTTFBGenRatio = 20
+)
 
 // promptTooLongMessage 11115 透传 message：上游 body 原文（含真实 token 数/
 // 上限值/requestId，客户端自行排查）；空 body 兜底为可读分类短文案（不编造原文）。
